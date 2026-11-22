@@ -19,6 +19,7 @@ class PowerSchoolAPI {
         this.baseUrl = '';
         this.username = '';
         this.password = '';
+        this.authMethod = 'session'; // 'session' | 'sso' | 'sso-manual'
 
         this.sessionValid = false;
         this.lastSessionCheck = 0;
@@ -28,6 +29,17 @@ class PowerSchoolAPI {
         this.contentIdCache = new Map();
         this.workspaceState = null;
         this.rejectUnauthorized = true;
+    }
+
+    /**
+     * @param {object} _provider
+     * @param {object} _manualProvider
+     */
+    setAuthProvider(_provider, _manualProvider) {
+        // Auth providers are registered with vscode.authentication; routing is by provider ID.
+        // References stored here for potential future direct use.
+        this._authProvider = _provider;
+        this._manualAuthProvider = _manualProvider;
     }
 
     setWorkspaceState(state) {
@@ -49,6 +61,7 @@ class PowerSchoolAPI {
     initialize() {
         const config = vscode.workspace.getConfiguration('ps-vscode-cpm');
         this.baseUrl = config.get('serverUrl', '').replace(/\/$/, '');
+        this.authMethod = config.get('authMethod', 'session');
         this.username = config.get('username');
         this.password = config.get('password');
         this.rejectUnauthorized = !config.get('allowInsecureSsl', false);
@@ -231,7 +244,45 @@ class PowerSchoolAPI {
     }
 
     async ensureAuthenticated() {
-        await this.ensureSessionAuth();
+        if (this.authMethod === 'sso') {
+            await this._ensureSSOAuth('powerschool-sso');
+        } else if (this.authMethod === 'sso-manual') {
+            await this._ensureSSOAuth('powerschool-sso-manual');
+        } else {
+            await this.ensureSessionAuth();
+        }
+    }
+
+    /** @param {string} providerId @param {boolean} [forceNew] */
+    async _ensureSSOAuth(providerId, forceNew = false) {
+        const session = await vscode.authentication.getSession(
+            providerId,
+            ['openid', 'profile', 'email'],
+            { createIfNone: !forceNew, forceNewSession: forceNew }
+        );
+        if (!session) {
+            const cmd = providerId === 'powerschool-sso-manual'
+                ? '"Sign In with PowerSchool SSO (Manual Cookie Paste)"'
+                : '"Sign In with PowerSchool SSO"';
+            throw new Error(`PowerSchool SSO session not available. Run ${cmd}.`);
+        }
+
+        const data = JSON.parse(session.accessToken);
+        const twelveHours = 12 * 60 * 60 * 1000;
+        const psSessionExpired = (Date.now() - data.psSessionCaptured) > twelveHours;
+        // idTokenExpiry is null in sso-manual mode — skip that check.
+        const idTokenExpired = data.idTokenExpiry ? Date.now() > data.idTokenExpiry : false;
+
+        if (idTokenExpired || psSessionExpired) {
+            await this._ensureSSOAuth(providerId, true);
+            return;
+        }
+
+        this.cookies.clear();
+        this.cookies.set('JSESSIONID', data.jsessionid);
+        this.cookies.set('psaid', data.psaid);
+        this.sessionValid = true;
+        this.lastSessionCheck = Date.now();
     }
 
     getAuthHeaders() {
@@ -240,7 +291,8 @@ class PowerSchoolAPI {
 
     // ── API requests ────────────────────────────────────────────────────────
 
-    async makeRequest(endpoint, method = 'GET', data = null) {
+    /** @returns {Promise<{statusCode: number, data: any}>} */
+    async makeRequest(endpoint, method = 'GET', data = null, _isRetry = false) {
         await this.ensureAuthenticated();
 
         const body = data ? (typeof data === 'string' ? data : JSON.stringify(data)) : null;
@@ -258,6 +310,17 @@ class PowerSchoolAPI {
 
         const opts = this._httpOptions(endpoint, method, extraHeaders);
         const res = await this._httpRequest(opts, body);
+
+        // On 401 in SSO mode, force re-auth once then retry.
+        const isSSOMode = this.authMethod === 'sso' || this.authMethod === 'sso-manual';
+        if (res.statusCode === 401 && isSSOMode && !_isRetry) {
+            this.sessionValid = false;
+            const providerId = this.authMethod === 'sso-manual'
+                ? 'powerschool-sso-manual'
+                : 'powerschool-sso';
+            await this._ensureSSOAuth(providerId, true);
+            return this.makeRequest(endpoint, method, data, true);
+        }
 
         if (res.statusCode === 403) {
             throw new Error('Insufficient PowerSchool permissions. Ensure your account has CPM admin access.');

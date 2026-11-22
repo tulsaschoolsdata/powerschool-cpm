@@ -122,6 +122,8 @@ class PowerSchoolTreeProvider {
         this.folderDecorations = new Map();  // Track folder decoration types by path
         /** @type {string|null} null = web_root mode; 'queries_root' | 'user_schema_root' = schema mode */
         this.schemaRoot = null;
+        /** @type {(() => Promise<boolean>)|null} awaited before loading; false keeps the tree empty (no sign-in) */
+        this.connectionGate = null;
     }
         setLocalRootPath(newRootPath) {
             this.localRootPath = newRootPath;
@@ -186,6 +188,11 @@ class PowerSchoolTreeProvider {
     }
     
     async getChildren(element) {
+        // Hold off any server call (and therefore sign-in) until server settings are confirmed
+        if (this.connectionGate && !(await this.connectionGate())) {
+            return [];
+        }
+
         // Initialize API if not already done
         if (!this.psApi.baseUrl) {
             try {

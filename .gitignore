@@ -1,6 +1,9 @@
 # Node modules
 node_modules/
 
+# One-off test scripts (contain secrets or tokens)
+get-id-token.js
+
 # VS Code settings (except example)
 .vscode/
 !example_workspace/.vscode/
@@ -46,3 +49,4 @@ Thumbs.db
 
 *.vsixdocs.*
 docs/
+sso-playwright-spike.js

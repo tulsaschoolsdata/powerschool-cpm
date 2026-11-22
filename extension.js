@@ -1,5 +1,6 @@
 const vscode = require('vscode');
 const { PowerSchoolAPI } = require('./modules/powerschool-api');
+const { PowerSchoolAuthProvider, PS_AUTH_PROVIDER_ID, PS_AUTH_PROVIDER_MANUAL_ID } = require('./modules/powerschool-auth-provider');
 const { PowerSchoolTreeProvider } = require('./modules/tree-provider');
 const {
     registerCommands,
@@ -22,6 +23,51 @@ function activate(context) {
     // Initialize PowerSchool API and Tree Provider
     const api = new PowerSchoolAPI();
     let initError = null;
+
+    // Shared map: nonce → {resolve, reject} for PKCE auth code callbacks
+    const pendingAuthCallbacks = new Map();
+
+    // URI handler: receives vscode://tulsaschoolsdata.ps-vscode-cpm/auth-callback?code=...&state=<nonce>
+    context.subscriptions.push(
+        vscode.window.registerUriHandler({
+            handleUri(uri) {
+                const params = new URLSearchParams(uri.query);
+                const nonce = params.get('state');
+                const cb = pendingAuthCallbacks.get(nonce);
+                if (cb) {
+                    pendingAuthCallbacks.delete(nonce);
+                    params.get('error')
+                        ? cb.reject(new Error(params.get('error_description') ?? params.get('error') ?? 'SSO error'))
+                        : cb.resolve(params.get('code') ?? '');
+                }
+            }
+        })
+    );
+
+    // Register the full SSO auth provider (Phase 1 MSAL + Phase 2 guided cookie paste)
+    const authProvider = new PowerSchoolAuthProvider(context, pendingAuthCallbacks);
+    context.subscriptions.push(
+        vscode.authentication.registerAuthenticationProvider(
+            PS_AUTH_PROVIDER_ID,
+            'PowerSchool SSO',
+            authProvider,
+            { supportsMultipleAccounts: false }
+        )
+    );
+
+    // Register the manual SSO auth provider (Phase 2 only — guided cookie paste)
+    const manualAuthProvider = new PowerSchoolAuthProvider(context, pendingAuthCallbacks, { manualMode: true });
+    context.subscriptions.push(
+        vscode.authentication.registerAuthenticationProvider(
+            PS_AUTH_PROVIDER_MANUAL_ID,
+            'PowerSchool SSO (Manual)',
+            manualAuthProvider,
+            { supportsMultipleAccounts: false }
+        )
+    );
+
+    api.setAuthProvider(authProvider, manualAuthProvider);
+
     try {
         api.initialize(); // Load configuration from VS Code settings
     } catch (error) {
@@ -156,11 +202,45 @@ function activate(context) {
     const pluginCommands = registerPluginCommands(context, api, treeProvider);
     const snippetCommands = registerSnippetCommands(context, api, treeProvider);
 
+    const ssoSignIn = vscode.commands.registerCommand('ps-vscode-cpm.ssoSignIn', async () => {
+        try {
+            const session = await vscode.authentication.getSession(
+                PS_AUTH_PROVIDER_ID,
+                ['openid', 'profile', 'email'],
+                { createIfNone: true }
+            );
+            vscode.window.showInformationMessage(
+                `Signed in to PowerSchool SSO as ${session.account.label}`
+            );
+        } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            vscode.window.showErrorMessage(`PowerSchool SSO sign-in failed: ${msg}`);
+        }
+    });
+
+    const ssoManualSignIn = vscode.commands.registerCommand('ps-vscode-cpm.ssoManualSignIn', async () => {
+        try {
+            const session = await vscode.authentication.getSession(
+                PS_AUTH_PROVIDER_MANUAL_ID,
+                ['openid', 'profile', 'email'],
+                { createIfNone: true, forceNewSession: true }
+            );
+            vscode.window.showInformationMessage(
+                `Signed in to PowerSchool (manual SSO) as ${session.account.label}`
+            );
+        } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            vscode.window.showErrorMessage(`PowerSchool manual SSO sign-in failed: ${msg}`);
+        }
+    });
+
     context.subscriptions.push(
         workspaceWatcher,
         configWatcher,
         serverInfoConfigWatcher,
         fileSaveWatcher,
+        ssoSignIn,
+        ssoManualSignIn,
         ...basicCommands,
         ...fileCommands,
         ...pluginCommands,
@@ -192,28 +272,34 @@ function activate(context) {
         // Store globally for cleanup
         global.powerschoolCpmTreeView = treeView;
 
-        // Show server settings confirmation when panel is first opened
-        let hasShownSettingsAlert = false;
-        treeView.onDidChangeVisibility(async (e) => {
-            if (e.visible && !hasShownSettingsAlert) {
-                hasShownSettingsAlert = true;
+        // Confirm server settings before the tree's first load, since loading triggers sign-in.
+        // "Change Settings" puts the connection on hold; the tree shows a Connect button
+        // (viewsWelcome, ps-vscode-cpm.connectionOnHold) that runs ps-vscode-cpm.refresh to release it.
+        let settingsCheck = null;
+        treeProvider.connectionGate = () => {
+            if (!settingsCheck) {
+                settingsCheck = (async () => {
+                    const config = vscode.workspace.getConfiguration('ps-vscode-cpm');
+                    const serverUrl = config.get('serverUrl', '(not configured)') || '(not configured)';
+                    const pluginWebRoot = config.get('pluginWebRoot', 'web_root') || 'web_root';
 
-                const config = vscode.workspace.getConfiguration('ps-vscode-cpm');
-                const serverUrl = config.get('serverUrl', '(not configured)') || '(not configured)';
-                const pluginWebRoot = config.get('pluginWebRoot', 'web_root') || 'web_root';
+                    const choice = await vscode.window.showInformationMessage(
+                        `PowerSchool CPM Settings:\n\nServer: ${serverUrl}\nPlugin Root: ${pluginWebRoot}`,
+                        { modal: true },
+                        'Continue',
+                        'Change Settings'
+                    );
 
-                const choice = await vscode.window.showInformationMessage(
-                    `PowerSchool CPM Settings:\n\nServer: ${serverUrl}\nPlugin Root: ${pluginWebRoot}`,
-                    { modal: true },
-                    'Continue',
-                    'Change Settings'
-                );
-
-                if (choice === 'Change Settings') {
-                    vscode.commands.executeCommand('workbench.action.openSettings', 'ps-vscode-cpm');
-                }
+                    if (choice === 'Change Settings') {
+                        await vscode.commands.executeCommand('setContext', 'ps-vscode-cpm.connectionOnHold', true);
+                        vscode.commands.executeCommand('workbench.action.openSettings', 'ps-vscode-cpm');
+                        return false;
+                    }
+                    return true;
+                })();
             }
-        });
+            return settingsCheck;
+        };
         
         // Register panel tree views
         serverInfoView = vscode.window.createTreeView('ps-vscode-cpm-server-info', {

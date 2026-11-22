@@ -2,8 +2,8 @@
   "name": "ps-vscode-cpm",
   "displayName": "ps-vscode-cpm",
   "description": "Manage custom pages in PowerSchool",
-  "version": "0.6.2",
-  "publisher": "zuvy",
+  "version": "0.8.0",
+  "publisher": "tulsaschoolsdata",
   "engines": {
     "vscode": "^1.104.0"
   },
@@ -14,11 +14,13 @@
     "type": "git",
     "url": "https://github.com/zuvy/ps-vscode-cpm.git"
   },
-  "activationEvents": ["onStartupFinished"],
+  "activationEvents": [
+    "onStartupFinished",
+    "onUri"
+  ],
   "main": "./extension.js",
   "contributes": {
     "commands": [
-
       {
         "command": "ps-vscode-cpm.refresh",
         "title": "Refresh",
@@ -166,6 +168,14 @@
         "command": "ps-vscode-cpm.compareWithOriginal",
         "title": "Compare with Original",
         "category": "PowerSchool CPM"
+      },
+      {
+        "command": "ps-vscode-cpm.ssoSignIn",
+        "title": "ps-vscode-cpm: Sign In with PowerSchool SSO"
+      },
+      {
+        "command": "ps-vscode-cpm.ssoManualSignIn",
+        "title": "ps-vscode-cpm: Sign In with PowerSchool SSO (Manual Cookie Paste)"
       }
     ],
     "views": {
@@ -201,6 +211,13 @@
         }
       ]
     },
+    "viewsWelcome": [
+      {
+        "view": "ps-vscode-cpm-explorer",
+        "contents": "Connection is on hold while you review the server settings.\n[Connect to PowerSchool](command:ps-vscode-cpm.refresh)\n[Open Settings](command:ps-vscode-cpm.openSettings)",
+        "when": "ps-vscode-cpm.connectionOnHold"
+      }
+    ],
     "menus": {
       "commandPalette": [
         {
@@ -257,7 +274,7 @@
         "ps-vscode-cpm.allowInsecureSsl": {
           "type": "boolean",
           "default": false,
-          "description": "Disable TLS certificate verification (insecure). Set to true only if your PowerSchool server uses a self-signed or internal CA certificate. Requests include admin credentials — leave false unless required.",
+          "description": "Disable TLS certificate verification (insecure). Set to true only if your PowerSchool server uses a self-signed or internal CA certificate. Requests include admin credentials \u2014 leave false unless required.",
           "scope": "window"
         },
         "ps-vscode-cpm.username": {
@@ -269,7 +286,64 @@
         "ps-vscode-cpm.password": {
           "type": "string",
           "default": "",
-          "description": "PowerSchool password for CPM session authentication (fallback for CPM APIs)",
+          "description": "PowerSchool password for CPM session authentication. Used only when authMethod is 'session'. Not used in SSO modes.",
+          "scope": "window"
+        },
+        "ps-vscode-cpm.authMethod": {
+          "type": "string",
+          "enum": [
+            "session",
+            "sso",
+            "sso-manual"
+          ],
+          "enumDescriptions": [
+            "Username/password session login (default, works on all servers)",
+            "Microsoft SSO with automatic cookie capture \u2014 opens Chrome/Edge via Playwright, you sign in, the session cookies are copied automatically (see ssoUsePlaywright). Falls back to guided cookie paste if that fails.",
+            "Manual SSO cookie paste \u2014 open PS in browser yourself, then paste JSESSIONID + psaid. No MSAL setup required."
+          ],
+          "default": "session",
+          "description": "Authentication method for the PowerSchool server.",
+          "scope": "window"
+        },
+        "ps-vscode-cpm.oidcTenantId": {
+          "type": "string",
+          "default": "",
+          "description": "Azure AD tenant ID for PowerSchool OIDC SSO (e.g., 3ba516a8-acff-4799-b41e-3e5364ddf80a). Required for authMethod 'sso'.",
+          "scope": "window"
+        },
+        "ps-vscode-cpm.oidcClientId": {
+          "type": "string",
+          "default": "",
+          "description": "Azure AD client ID for the PowerSchool OIDC app (e.g., 14fade49-a2a3-45d0-a603-3a28f1df39c9). Required for authMethod 'sso'.",
+          "scope": "window"
+        },
+        "ps-vscode-cpm.ssoUsePlaywright": {
+          "type": "boolean",
+          "default": true,
+          "description": "Use a Playwright-driven browser to capture PowerSchool session cookies automatically during SSO sign-in. Requires Google Chrome or Microsoft Edge installed. Falls back to guided cookie paste if unavailable.",
+          "scope": "window"
+        },
+        "ps-vscode-cpm.ssoBrowserChannel": {
+          "type": "string",
+          "enum": [
+            "chrome",
+            "msedge",
+            "chromium"
+          ],
+          "default": "chrome",
+          "description": "Which installed browser Playwright drives for SSO cookie capture.",
+          "scope": "window"
+        },
+        "ps-vscode-cpm.ssoBrowserTimeoutSeconds": {
+          "type": "number",
+          "default": 180,
+          "description": "How long to wait for the user to complete SSO in the Playwright browser window before falling back to cookie paste.",
+          "scope": "window"
+        },
+        "ps-vscode-cpm.oauthClientId": {
+          "type": "string",
+          "default": "",
+          "description": "PowerSchool OAuth client ID for API access (e.g., 777af93a-6c5f-4e0e-86cc-adaa64631bf1). Used for authMethod 'sso'.",
           "scope": "window"
         },
         "ps-vscode-cpm.pluginWebRoot": {
@@ -295,7 +369,11 @@
         },
         "ps-vscode-cpm.contentRoot": {
           "type": "string",
-          "enum": ["web_root", "queries_root", "user_schema_root"],
+          "enum": [
+            "web_root",
+            "queries_root",
+            "user_schema_root"
+          ],
           "default": "web_root",
           "description": "Which CPM content root to browse. Use 'web_root' for standard pages, 'queries_root' or 'user_schema_root' for extended schema."
         }
@@ -305,7 +383,10 @@
   "scripts": {
     "lint": "eslint ."
   },
-  "dependencies": {},
+  "dependencies": {
+    "@azure/msal-node": "^5.2.2",
+    "playwright-core": "^1.62.1"
+  },
   "devDependencies": {
     "@types/node": "22.x",
     "@types/vscode": "^1.104.0",
