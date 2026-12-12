@@ -20,8 +20,8 @@ function generateMultipartData(fields, boundary) {
 class PowerSchoolAPI {
     constructor() {
         this.baseUrl = '';
-        this.username = '';
-        this.password = '';
+        /** @type {{ getCredentials: (origin: string) => Promise<{ credentials: { username: string, password: string, source: string } | null, problems: string[] }> } | null} */
+        this._credentials = null;
         /** @type {{ session: boolean, sso: boolean }} checkbox settings ps-vscode-cpm.loginMethods.* */
         this.loginMethods = { session: false, sso: false };
         /** @type {'session' | 'sso' | null} method used for the current connection */
@@ -50,6 +50,11 @@ class PowerSchoolAPI {
         this._manualAuthProvider = _manualProvider;
     }
 
+    /** Session-login credentials come only from this service (secure store or git-ignored env file). */
+    setCredentialService(service) {
+        this._credentials = service;
+    }
+
     setGlobalState(state) {
         this.globalState = state;
     }
@@ -74,8 +79,6 @@ class PowerSchoolAPI {
         const config = vscode.workspace.getConfiguration('ps-vscode-cpm');
         this.baseUrl = config.get('serverUrl', '').replace(/\/$/, '');
         this.loginMethods = readLoginMethods(config);
-        this.username = config.get('username');
-        this.password = config.get('password');
 
         if (!this.baseUrl) {
             throw new Error('PowerSchool server URL not configured. Please set ps-vscode-cpm.serverUrl in settings.');
@@ -185,11 +188,12 @@ class PowerSchoolAPI {
         this.parseCookies(res.headers['set-cookie']);
     }
 
-    async submitLogin() {
+    /** @param {string} username @param {string} password */
+    async submitLogin(username, password) {
         const postData = new URLSearchParams({
-            username: this.username,
-            password: this.password,
-            ldappassword: this.password,
+            username,
+            password,
+            ldappassword: password,
             request_locale: 'en_US'
         }).toString();
 
@@ -242,13 +246,21 @@ class PowerSchoolAPI {
         let isLoggedIn = await this.checkSession();
 
         if (!isLoggedIn) {
-            if (!this.username || !this.password) {
-                throw new Error('PowerSchool session credentials missing. Please configure username and password in VS Code settings.');
+            if (!this._credentials) {
+                throw new Error('PowerSchool session credentials are not available.');
+            }
+            const { credentials, problems } = await this._credentials.getCredentials(new URL(this.baseUrl).origin);
+            if (!credentials) {
+                throw new Error([
+                    'No PowerSchool session credentials found. Run "ps-vscode-cpm: Store Session Credentials",',
+                    'or put PS_USER and PS_PASS in a git-ignored .env.local.',
+                    ...problems
+                ].join(' '));
             }
             await this.getLoginPage();
-            isLoggedIn = await this.submitLogin();
+            isLoggedIn = await this.submitLogin(credentials.username, credentials.password);
             if (!isLoggedIn) {
-                throw new Error('PowerSchool login failed. Please check your credentials.');
+                throw new Error(`PowerSchool login failed with the credentials from ${credentials.source}.`);
             }
         }
 

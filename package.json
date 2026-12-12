@@ -180,6 +180,10 @@
       {
         "command": "ps-vscode-cpm.chooseLoginMethod",
         "title": "ps-vscode-cpm: Choose Sign-In Method for This Server"
+      },
+      {
+        "command": "ps-vscode-cpm.storeCredentials",
+        "title": "ps-vscode-cpm: Store Session Credentials"
       }
     ],
     "views": {
@@ -244,6 +248,10 @@
         {
           "command": "ps-vscode-cpm.chooseLoginMethod",
           "when": "config.ps-vscode-cpm.loginMethods.sso && config.ps-vscode-cpm.loginMethods.session"
+        },
+        {
+          "command": "ps-vscode-cpm.storeCredentials",
+          "when": "config.ps-vscode-cpm.loginMethods.session"
         }
       ],
       "view/title": [
@@ -304,17 +312,64 @@
           "scope": "application",
           "markdownDescription": "Allow **SSO** sign-in through your identity provider. No stored password is needed.\n\nIf neither Session nor SSO is checked, the extension does not connect or prompt."
         },
+        "ps-vscode-cpm.session.secureStore": {
+          "type": "string",
+          "enum": [
+            "os",
+            "1password",
+            "bitwarden"
+          ],
+          "enumDescriptions": [
+            "macOS Keychain (service \"powerschool\", shared with ps-mcp) or VS Code secret storage on Windows/Linux",
+            "1Password CLI (op), unlocked through the 1Password app",
+            "Bitwarden CLI (bw); run \"bw login\" once in a terminal"
+          ],
+          "default": "os",
+          "scope": "application",
+          "markdownDescription": "Where **Session** sign-in reads `PS_USER` and `PS_PASS` first. If it has none, the extension falls back to `.env.local`, then `.env.development.local` (see `#ps-vscode-cpm.session.envFileLocation#`)."
+        },
+        "ps-vscode-cpm.session.passwordManagerRefs": {
+          "type": "object",
+          "default": {},
+          "additionalProperties": {
+            "type": "string"
+          },
+          "scope": "application",
+          "markdownDescription": "References for 1Password or Bitwarden, never the values. Keys are `PS_USER` and `PS_PASS`, or `<host>/PS_PASS` for one server only.\n\n1Password: `{ \"PS_USER\": \"op://Work/PowerSchool/username\", \"PS_PASS\": \"op://Work/PowerSchool/password\" }`\n\nBitwarden: item IDs, e.g. `{ \"PS_USER\": \"<item id>\", \"PS_PASS\": \"<item id>\" }`"
+        },
+        "ps-vscode-cpm.session.envFileLocation": {
+          "type": "string",
+          "enum": [
+            "repo",
+            "global"
+          ],
+          "enumDescriptions": [
+            "Read .env.local, then .env.development.local, in the open repo. They must be git-ignored and not tracked.",
+            "Read only the file in session.globalEnvFile; ignore repo env files."
+          ],
+          "default": "repo",
+          "scope": "application",
+          "description": "Which env file Session sign-in falls back to when the secure store has no credentials."
+        },
+        "ps-vscode-cpm.session.globalEnvFile": {
+          "type": "string",
+          "default": "~/.config/powerschool/.env.local",
+          "scope": "application",
+          "markdownDescription": "Global env file used when `#ps-vscode-cpm.session.envFileLocation#` is `global`. Must be named `.env.local` or `.env.development.local` and must not be inside a git repository."
+        },
         "ps-vscode-cpm.username": {
           "type": "string",
           "default": "",
-          "description": "PowerSchool username for CPM session authentication (fallback for CPM APIs)",
-          "scope": "window"
+          "description": "Deprecated: no longer read. Use \"Store Session Credentials\".",
+          "scope": "window",
+          "markdownDeprecationMessage": "No longer used. Session credentials come from a secure store (Keychain / VS Code secret storage, 1Password, Bitwarden) or a git-ignored `.env.local`. Run **ps-vscode-cpm: Store Session Credentials**."
         },
         "ps-vscode-cpm.password": {
           "type": "string",
           "default": "",
-          "description": "PowerSchool password for session sign-in. Used only when loginMethods.session is checked. Not used for SSO.",
-          "scope": "window"
+          "description": "Deprecated: no longer read. Use \"Store Session Credentials\".",
+          "scope": "window",
+          "markdownDeprecationMessage": "No longer used. Session credentials come from a secure store (Keychain / VS Code secret storage, 1Password, Bitwarden) or a git-ignored `.env.local`. Run **ps-vscode-cpm: Store Session Credentials**."
         },
         "ps-vscode-cpm.authMethod": {
           "type": "string",

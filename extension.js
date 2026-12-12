@@ -10,6 +10,11 @@ const {
 } = require('./modules/commands');
 const pathUtils = require('./modules/path-utils');
 const { readLoginMethods, migrateAuthMethod } = require('./modules/login-methods');
+const { CredentialService } = require('./modules/credentials');
+const { getOutputChannel } = require('./modules/commands');
+
+/** @type {CredentialService | null} kept for deactivate() */
+let credentialService = null;
 const {
     ServerInfoProvider,
     CommandsProvider,
@@ -69,6 +74,11 @@ function activate(context) {
 
     api.setAuthProvider(authProvider, manualAuthProvider);
     api.setGlobalState(context.globalState);
+
+    // Session-login credentials: secure store or git-ignored env file only, never settings.
+    credentialService = new CredentialService(context);
+    api.setCredentialService(credentialService);
+    credentialService.migrateLegacySettings().catch(() => {});
 
     // Sign-in methods are opt-in checkboxes. With neither checked the tree shows a
     // "Set up sign-in" welcome view and nothing connects or prompts.
@@ -154,6 +164,11 @@ function activate(context) {
                 !readLoginMethods(vscode.workspace.getConfiguration('ps-vscode-cpm')).sso) {
                 authProvider.clearAll().catch(() => {});
                 manualAuthProvider.clearAll().catch(() => {});
+            }
+            // Drop any unlocked Bitwarden session when session sign-in or its source changes.
+            if (e.affectsConfiguration('ps-vscode-cpm.loginMethods.session') ||
+                e.affectsConfiguration('ps-vscode-cpm.session')) {
+                credentialService?.lockBitwarden();
             }
             api.clearAuth();
             try {
@@ -256,6 +271,10 @@ function activate(context) {
         }
     });
 
+    const storeCredentials = vscode.commands.registerCommand('ps-vscode-cpm.storeCredentials', () =>
+        credentialService?.storeCredentialsCommand()
+    );
+
     const chooseLoginMethod = vscode.commands.registerCommand('ps-vscode-cpm.chooseLoginMethod', async () => {
         try {
             const method = await api.promptLoginMethod();
@@ -269,6 +288,7 @@ function activate(context) {
     });
 
     context.subscriptions.push(
+        storeCredentials,
         chooseLoginMethod,
         workspaceWatcher,
         configWatcher,
@@ -314,6 +334,8 @@ function activate(context) {
         treeProvider.connectionGate = () => {
             if (!settingsCheck) {
                 settingsCheck = (async () => {
+                    // Not awaited: the warning shouldn't hold up the settings check.
+                    credentialService?.reportEnvFindings(getOutputChannel()).catch(() => {});
                     const config = vscode.workspace.getConfiguration('ps-vscode-cpm');
                     const serverUrl = config.get('serverUrl', '(not configured)') || '(not configured)';
                     const pluginWebRoot = config.get('pluginWebRoot', 'web_root') || 'web_root';
@@ -475,7 +497,9 @@ async function migrateLoginMethods(context) {
 }
 
 function deactivate() {
-    // Clean up any resources if needed
+    // Lock the Bitwarden CLI if this window unlocked it
+    const locking = credentialService?.lockBitwarden();
+    credentialService = null;
     
     // Dispose tree view
     if (global.powerschoolCpmTreeView) {
@@ -494,6 +518,9 @@ function deactivate() {
     if (global.powerschoolCpmApi) {
         global.powerschoolCpmApi = null;
     }
+
+    // VS Code waits for a returned promise during shutdown
+    return locking;
 }
 
 module.exports = {

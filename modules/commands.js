@@ -935,5 +935,6 @@ module.exports = {
     registerFileCommands,
     registerPluginCommands,
     registerSnippetCommands,
-    findFirstDifference
+    findFirstDifference,
+    getOutputChannel
 };
