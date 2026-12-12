@@ -100,8 +100,8 @@ public client and means no secret ships inside the extension.
 ```json
 "ps-vscode-cpm.serverUrl": "https://pstest.yourdistrict.org",
 "ps-vscode-cpm.authMethod": "sso",
-"ps-vscode-cpm.oidcTenantId": "3ba516a8-acff-4799-b41e-3e5364ddf80a",
-"ps-vscode-cpm.oidcClientId": "14fade49-a2a3-45d0-a603-3a28f1df39c9"
+"ps-vscode-cpm.oidcTenantId": "00000000-0000-0000-0000-000000000000",
+"ps-vscode-cpm.oidcClientId": "00000000-0000-0000-0000-000000000000"
 ```
 
 (Those IDs are the Tulsa `PowerSchoolTestSSO` app — substitute your own tenant and client.)

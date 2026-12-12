@@ -1,4 +1,5 @@
 const vscode = require('vscode');
+const { readLoginMethods, resolveLoginMethod } = require('./login-methods');
 const https = require('https');
 const pathUtils = require('./path-utils');
 const path = require('path');
@@ -188,6 +189,11 @@ class PowerSchoolTreeProvider {
     }
     
     async getChildren(element) {
+        // No sign-in method checked: stay empty and quiet; the welcome view explains how to set one up
+        if (resolveLoginMethod(readLoginMethods(vscode.workspace.getConfiguration('ps-vscode-cpm'))) === 'none') {
+            return [];
+        }
+
         // Hold off any server call (and therefore sign-in) until server settings are confirmed
         if (this.connectionGate && !(await this.connectionGate())) {
             return [];

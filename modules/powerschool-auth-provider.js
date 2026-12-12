@@ -28,6 +28,10 @@ class PowerSchoolAuthProvider {
     }
 
     async createSession(scopes) {
+        if (!vscode.workspace.getConfiguration('ps-vscode-cpm').get('loginMethods.sso', false)) {
+            throw new Error('SSO sign-in is turned off. Check ps-vscode-cpm.loginMethods.sso to use it.');
+        }
+
         let idToken = null;
         let idTokenExpiry = null;
         let account = { id: crypto.randomUUID(), label: 'PowerSchool User' };
@@ -80,6 +84,12 @@ class PowerSchoolAuthProvider {
     async removeSession(sessionId) {
         await this._context.secrets.delete(this._storageKey);
         this._sessionChangeEmitter.fire({ added: [], removed: [{ id: sessionId }], changed: [] });
+    }
+
+    /** Sign out of whatever session this provider has stored (used when SSO is unchecked). */
+    async clearAll() {
+        const [session] = await this.getSessions();
+        if (session) await this.removeSession(session.id);
     }
 
     // ── Phase 1: Microsoft OIDC token via vscode:// URI handler ────────────
