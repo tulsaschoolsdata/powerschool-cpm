@@ -1,6 +1,7 @@
 const vscode = require('vscode');
 const path = require('path');
 const fs = require('fs');
+const { readLoginMethods } = require('./login-methods');
 
 /**
  * Tree item for displaying info or clickable commands
@@ -57,7 +58,8 @@ class ServerInfoProvider {
 
         const config = vscode.workspace.getConfiguration('ps-vscode-cpm');
         const serverUrl = config.get('serverUrl', 'Not configured');
-        const username = config.get('username', 'Not configured');
+        const methods = readLoginMethods(config);
+        const signIn = [methods.sso && 'SSO', methods.session && 'Session'].filter(Boolean).join(', ') || 'none enabled';
         const pluginWebRoot = config.get('pluginWebRoot', 'web_root');
 
         const pathUtils = require('./path-utils');
@@ -72,11 +74,11 @@ class ServerInfoProvider {
             }
         ));
         items.push(new PanelTreeItem(
-            `User: ${username}`,
+            `Sign-in: ${signIn}`,
             'serverInfo',
             {
                 iconPath: new vscode.ThemeIcon('account'),
-                tooltip: `PowerSchool Username: ${username}`
+                tooltip: 'Enabled sign-in methods (ps-vscode-cpm.loginMethods)'
             }
         ));
         items.push(new PanelTreeItem(

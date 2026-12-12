@@ -1,5 +1,6 @@
 const vscode = require('vscode');
 const { PowerSchoolAPI } = require('./modules/powerschool-api');
+const { PowerSchoolAuthProvider, PS_AUTH_PROVIDER_ID, PS_AUTH_PROVIDER_MANUAL_ID } = require('./modules/powerschool-auth-provider');
 const { PowerSchoolTreeProvider } = require('./modules/tree-provider');
 const {
     registerCommands,
@@ -8,6 +9,12 @@ const {
     registerSnippetCommands
 } = require('./modules/commands');
 const pathUtils = require('./modules/path-utils');
+const { readLoginMethods, migrateAuthMethod } = require('./modules/login-methods');
+const { CredentialService } = require('./modules/credentials');
+const { getOutputChannel } = require('./modules/commands');
+
+/** @type {CredentialService | null} kept for deactivate() */
+let credentialService = null;
 const {
     ServerInfoProvider,
     CommandsProvider,
@@ -22,6 +29,66 @@ function activate(context) {
     // Initialize PowerSchool API and Tree Provider
     const api = new PowerSchoolAPI();
     let initError = null;
+
+    // Shared map: nonce → {resolve, reject} for PKCE auth code callbacks
+    const pendingAuthCallbacks = new Map();
+
+    // URI handler: receives vscode://tulsaschoolsdata.ps-vscode-cpm/auth-callback?code=...&state=<nonce>
+    context.subscriptions.push(
+        vscode.window.registerUriHandler({
+            handleUri(uri) {
+                const params = new URLSearchParams(uri.query);
+                const nonce = params.get('state');
+                const cb = pendingAuthCallbacks.get(nonce);
+                if (cb) {
+                    pendingAuthCallbacks.delete(nonce);
+                    params.get('error')
+                        ? cb.reject(new Error(params.get('error_description') ?? params.get('error') ?? 'SSO error'))
+                        : cb.resolve(params.get('code') ?? '');
+                }
+            }
+        })
+    );
+
+    // Register the full SSO auth provider (Phase 1 MSAL + Phase 2 guided cookie paste)
+    const authProvider = new PowerSchoolAuthProvider(context, pendingAuthCallbacks);
+    context.subscriptions.push(
+        vscode.authentication.registerAuthenticationProvider(
+            PS_AUTH_PROVIDER_ID,
+            'PowerSchool SSO',
+            authProvider,
+            { supportsMultipleAccounts: false }
+        )
+    );
+
+    // Register the manual SSO auth provider (Phase 2 only — guided cookie paste)
+    const manualAuthProvider = new PowerSchoolAuthProvider(context, pendingAuthCallbacks, { manualMode: true });
+    context.subscriptions.push(
+        vscode.authentication.registerAuthenticationProvider(
+            PS_AUTH_PROVIDER_MANUAL_ID,
+            'PowerSchool SSO (Manual)',
+            manualAuthProvider,
+            { supportsMultipleAccounts: false }
+        )
+    );
+
+    api.setAuthProvider(authProvider, manualAuthProvider);
+    api.setGlobalState(context.globalState);
+
+    // Session-login credentials: secure store or git-ignored env file only, never settings.
+    credentialService = new CredentialService(context);
+    api.setCredentialService(credentialService);
+    credentialService.migrateLegacySettings().catch(() => {});
+
+    // Sign-in methods are opt-in checkboxes. With neither checked the tree shows a
+    // "Set up sign-in" welcome view and nothing connects or prompts.
+    const updateLoginMethodContext = () => {
+        const methods = readLoginMethods(vscode.workspace.getConfiguration('ps-vscode-cpm'));
+        vscode.commands.executeCommand('setContext', 'ps-vscode-cpm.noLoginMethod', !methods.session && !methods.sso);
+    };
+    updateLoginMethodContext();
+    migrateLoginMethods(context).catch(() => { /* settings stay as they are; user can set the checkboxes */ });
+
     try {
         api.initialize(); // Load configuration from VS Code settings
     } catch (error) {
@@ -91,6 +158,18 @@ function activate(context) {
         const sharedRootChanged = e.affectsConfiguration('ps-plugin.workspaceRoot');
 
         if (cpmChanged) {
+            updateLoginMethodContext();
+            // Unchecking SSO signs out of both SSO providers so nothing stays signed in.
+            if (e.affectsConfiguration('ps-vscode-cpm.loginMethods.sso') &&
+                !readLoginMethods(vscode.workspace.getConfiguration('ps-vscode-cpm')).sso) {
+                authProvider.clearAll().catch(() => {});
+                manualAuthProvider.clearAll().catch(() => {});
+            }
+            // Drop any unlocked Bitwarden session when session sign-in or its source changes.
+            if (e.affectsConfiguration('ps-vscode-cpm.loginMethods.session') ||
+                e.affectsConfiguration('ps-vscode-cpm.session')) {
+                credentialService?.lockBitwarden();
+            }
             api.clearAuth();
             try {
                 api.initialize();
@@ -128,6 +207,10 @@ function activate(context) {
         if (api.contentIdCache.has(remotePath)) {
             return;
         }
+        // Only pre-fetch on an existing connection; a file save must never start a sign-in.
+        if (!api.sessionValid) {
+            return;
+        }
         api.downloadFileInfo(remotePath)
             .then(fileInfo => {
                 // Pre-fetch customContentId for better publish performance
@@ -156,11 +239,63 @@ function activate(context) {
     const pluginCommands = registerPluginCommands(context, api, treeProvider);
     const snippetCommands = registerSnippetCommands(context, api, treeProvider);
 
+    const ssoSignIn = vscode.commands.registerCommand('ps-vscode-cpm.ssoSignIn', async () => {
+        try {
+            const session = await vscode.authentication.getSession(
+                PS_AUTH_PROVIDER_ID,
+                ['openid', 'profile', 'email'],
+                { createIfNone: true }
+            );
+            vscode.window.showInformationMessage(
+                `Signed in to PowerSchool SSO as ${session.account.label}`
+            );
+        } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            vscode.window.showErrorMessage(`PowerSchool SSO sign-in failed: ${msg}`);
+        }
+    });
+
+    const ssoManualSignIn = vscode.commands.registerCommand('ps-vscode-cpm.ssoManualSignIn', async () => {
+        try {
+            const session = await vscode.authentication.getSession(
+                PS_AUTH_PROVIDER_MANUAL_ID,
+                ['openid', 'profile', 'email'],
+                { createIfNone: true, forceNewSession: true }
+            );
+            vscode.window.showInformationMessage(
+                `Signed in to PowerSchool (manual SSO) as ${session.account.label}`
+            );
+        } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            vscode.window.showErrorMessage(`PowerSchool manual SSO sign-in failed: ${msg}`);
+        }
+    });
+
+    const storeCredentials = vscode.commands.registerCommand('ps-vscode-cpm.storeCredentials', () =>
+        credentialService?.storeCredentialsCommand()
+    );
+
+    const chooseLoginMethod = vscode.commands.registerCommand('ps-vscode-cpm.chooseLoginMethod', async () => {
+        try {
+            const method = await api.promptLoginMethod();
+            api.clearAuth();
+            treeProvider.refresh();
+            vscode.window.showInformationMessage(`PowerSchool CPM will use ${method === 'sso' ? 'SSO' : 'Session'} sign-in for this server.`);
+        } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            vscode.window.showErrorMessage(msg);
+        }
+    });
+
     context.subscriptions.push(
+        storeCredentials,
+        chooseLoginMethod,
         workspaceWatcher,
         configWatcher,
         serverInfoConfigWatcher,
         fileSaveWatcher,
+        ssoSignIn,
+        ssoManualSignIn,
         ...basicCommands,
         ...fileCommands,
         ...pluginCommands,
@@ -192,28 +327,36 @@ function activate(context) {
         // Store globally for cleanup
         global.powerschoolCpmTreeView = treeView;
 
-        // Show server settings confirmation when panel is first opened
-        let hasShownSettingsAlert = false;
-        treeView.onDidChangeVisibility(async (e) => {
-            if (e.visible && !hasShownSettingsAlert) {
-                hasShownSettingsAlert = true;
+        // Confirm server settings before the tree's first load, since loading triggers sign-in.
+        // "Change Settings" puts the connection on hold; the tree shows a Connect button
+        // (viewsWelcome, ps-vscode-cpm.connectionOnHold) that runs ps-vscode-cpm.refresh to release it.
+        let settingsCheck = null;
+        treeProvider.connectionGate = () => {
+            if (!settingsCheck) {
+                settingsCheck = (async () => {
+                    // Not awaited: the warning shouldn't hold up the settings check.
+                    credentialService?.reportEnvFindings(getOutputChannel()).catch(() => {});
+                    const config = vscode.workspace.getConfiguration('ps-vscode-cpm');
+                    const serverUrl = config.get('serverUrl', '(not configured)') || '(not configured)';
+                    const pluginWebRoot = config.get('pluginWebRoot', 'web_root') || 'web_root';
 
-                const config = vscode.workspace.getConfiguration('ps-vscode-cpm');
-                const serverUrl = config.get('serverUrl', '(not configured)') || '(not configured)';
-                const pluginWebRoot = config.get('pluginWebRoot', 'web_root') || 'web_root';
+                    const choice = await vscode.window.showInformationMessage(
+                        `PowerSchool CPM Settings:\n\nServer: ${serverUrl}\nPlugin Root: ${pluginWebRoot}`,
+                        { modal: true },
+                        'Continue',
+                        'Change Settings'
+                    );
 
-                const choice = await vscode.window.showInformationMessage(
-                    `PowerSchool CPM Settings:\n\nServer: ${serverUrl}\nPlugin Root: ${pluginWebRoot}`,
-                    { modal: true },
-                    'Continue',
-                    'Change Settings'
-                );
-
-                if (choice === 'Change Settings') {
-                    vscode.commands.executeCommand('workbench.action.openSettings', 'ps-vscode-cpm');
-                }
+                    if (choice === 'Change Settings') {
+                        await vscode.commands.executeCommand('setContext', 'ps-vscode-cpm.connectionOnHold', true);
+                        vscode.commands.executeCommand('workbench.action.openSettings', 'ps-vscode-cpm');
+                        return false;
+                    }
+                    return true;
+                })();
             }
-        });
+            return settingsCheck;
+        };
         
         // Register panel tree views
         serverInfoView = vscode.window.createTreeView('ps-vscode-cpm-server-info', {
@@ -311,8 +454,52 @@ function activate(context) {
     vscode.window.showInformationMessage('PowerSchool CPM: Extension activated! Use the PowerSchool CPM icon in the Activity Bar to access your files.');
 }
 
+/**
+ * One-time move from the deprecated authMethod setting to the loginMethods checkboxes.
+ * Leaves the checkboxes alone if the user has already set either one.
+ * @param {vscode.ExtensionContext} context
+ */
+async function migrateLoginMethods(context) {
+    const DONE_KEY = 'ps-vscode-cpm.loginMethodsMigrated';
+    if (context.globalState.get(DONE_KEY)) return;
+
+    const config = vscode.workspace.getConfiguration('ps-vscode-cpm');
+    const Global = vscode.ConfigurationTarget.Global;
+    const valueOf = (key) => {
+        const i = config.inspect(key);
+        return i?.globalValue ?? i?.workspaceValue ?? i?.workspaceFolderValue;
+    };
+    const alreadySet = config.inspect('loginMethods.session')?.globalValue !== undefined ||
+        config.inspect('loginMethods.sso')?.globalValue !== undefined;
+
+    if (!alreadySet) {
+        const methods = migrateAuthMethod({
+            authMethod: valueOf('authMethod'),
+            hasPassword: Boolean(valueOf('password'))
+        });
+        if (methods) {
+            await config.update('loginMethods.session', methods.session, Global);
+            await config.update('loginMethods.sso', methods.sso, Global);
+            const on = [methods.sso && 'SSO', methods.session && 'Session'].filter(Boolean).join(' and ');
+            vscode.window.showInformationMessage(
+                `PowerSchool CPM: sign-in methods are now checkboxes. Turned on: ${on}, based on your old authMethod setting.`,
+                'Open Settings'
+            ).then(choice => {
+                if (choice) vscode.commands.executeCommand('workbench.action.openSettings', 'ps-vscode-cpm.loginMethods');
+            });
+        }
+    }
+
+    if (config.inspect('authMethod')?.globalValue !== undefined) {
+        await config.update('authMethod', undefined, Global);
+    }
+    await context.globalState.update(DONE_KEY, true);
+}
+
 function deactivate() {
-    // Clean up any resources if needed
+    // Lock the Bitwarden CLI if this window unlocked it
+    const locking = credentialService?.lockBitwarden();
+    credentialService = null;
     
     // Dispose tree view
     if (global.powerschoolCpmTreeView) {
@@ -331,6 +518,9 @@ function deactivate() {
     if (global.powerschoolCpmApi) {
         global.powerschoolCpmApi = null;
     }
+
+    // VS Code waits for a returned promise during shutdown
+    return locking;
 }
 
 module.exports = {

@@ -9,4 +9,9 @@ vsc-extension-quickstart.md
 **/eslint.config.mjs
 **/.vscode-test.*
 .env.local
-node_modules/**
+get-id-token.js
+.claude/**
+.github/**
+docs/**
+.mcp.json.bak
+sso-playwright-spike.js

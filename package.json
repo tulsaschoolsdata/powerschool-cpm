@@ -2,8 +2,8 @@
   "name": "ps-vscode-cpm",
   "displayName": "ps-vscode-cpm",
   "description": "Manage custom pages in PowerSchool",
-  "version": "0.6.2",
-  "publisher": "zuvy",
+  "version": "0.8.0",
+  "publisher": "tulsaschoolsdata",
   "engines": {
     "vscode": "^1.104.0"
   },
@@ -14,11 +14,13 @@
     "type": "git",
     "url": "https://github.com/zuvy/ps-vscode-cpm.git"
   },
-  "activationEvents": ["onStartupFinished"],
+  "activationEvents": [
+    "onStartupFinished",
+    "onUri"
+  ],
   "main": "./extension.js",
   "contributes": {
     "commands": [
-
       {
         "command": "ps-vscode-cpm.refresh",
         "title": "Refresh",
@@ -166,6 +168,22 @@
         "command": "ps-vscode-cpm.compareWithOriginal",
         "title": "Compare with Original",
         "category": "PowerSchool CPM"
+      },
+      {
+        "command": "ps-vscode-cpm.ssoSignIn",
+        "title": "ps-vscode-cpm: Sign In with PowerSchool SSO"
+      },
+      {
+        "command": "ps-vscode-cpm.ssoManualSignIn",
+        "title": "ps-vscode-cpm: Sign In with PowerSchool SSO (Manual Cookie Paste)"
+      },
+      {
+        "command": "ps-vscode-cpm.chooseLoginMethod",
+        "title": "ps-vscode-cpm: Choose Sign-In Method for This Server"
+      },
+      {
+        "command": "ps-vscode-cpm.storeCredentials",
+        "title": "ps-vscode-cpm: Store Session Credentials"
       }
     ],
     "views": {
@@ -201,11 +219,39 @@
         }
       ]
     },
+    "viewsWelcome": [
+      {
+        "view": "ps-vscode-cpm-explorer",
+        "contents": "No sign-in method is enabled. Choose Session, SSO, or both to connect to PowerSchool.\n[Set up sign-in](command:workbench.action.openSettings?%5B%22ps-vscode-cpm.loginMethods%22%5D)",
+        "when": "ps-vscode-cpm.noLoginMethod"
+      },
+      {
+        "view": "ps-vscode-cpm-explorer",
+        "contents": "Connection is on hold while you review the server settings.\n[Connect to PowerSchool](command:ps-vscode-cpm.refresh)\n[Open Settings](command:ps-vscode-cpm.openSettings)",
+        "when": "ps-vscode-cpm.connectionOnHold && !ps-vscode-cpm.noLoginMethod"
+      }
+    ],
     "menus": {
       "commandPalette": [
         {
           "command": "ps-vscode-cpm.noJsonFiles",
           "when": "false"
+        },
+        {
+          "command": "ps-vscode-cpm.ssoSignIn",
+          "when": "config.ps-vscode-cpm.loginMethods.sso"
+        },
+        {
+          "command": "ps-vscode-cpm.ssoManualSignIn",
+          "when": "config.ps-vscode-cpm.loginMethods.sso"
+        },
+        {
+          "command": "ps-vscode-cpm.chooseLoginMethod",
+          "when": "config.ps-vscode-cpm.loginMethods.sso && config.ps-vscode-cpm.loginMethods.session"
+        },
+        {
+          "command": "ps-vscode-cpm.storeCredentials",
+          "when": "config.ps-vscode-cpm.loginMethods.session"
         }
       ],
       "view/title": [
@@ -254,23 +300,128 @@
           "description": "PowerSchool server URL (must start with https://, e.g., https://pstest.yourschool.org)",
           "scope": "window"
         },
-        "ps-vscode-cpm.allowInsecureSsl": {
+        "ps-vscode-cpm.loginMethods.session": {
           "type": "boolean",
           "default": false,
-          "description": "Disable TLS certificate verification (insecure). Set to true only if your PowerSchool server uses a self-signed or internal CA certificate. Requests include admin credentials — leave false unless required.",
-          "scope": "window"
+          "scope": "application",
+          "markdownDescription": "Allow **Session** sign-in (PowerSchool username and password). Needs credentials set up."
+        },
+        "ps-vscode-cpm.loginMethods.sso": {
+          "type": "boolean",
+          "default": false,
+          "scope": "application",
+          "markdownDescription": "Allow **SSO** sign-in through your identity provider. No stored password is needed.\n\nIf neither Session nor SSO is checked, the extension does not connect or prompt."
+        },
+        "ps-vscode-cpm.session.secureStore": {
+          "type": "string",
+          "enum": [
+            "os",
+            "1password",
+            "bitwarden"
+          ],
+          "enumDescriptions": [
+            "macOS Keychain (service \"powerschool\", shared with ps-mcp) or VS Code secret storage on Windows/Linux",
+            "1Password CLI (op), unlocked through the 1Password app",
+            "Bitwarden CLI (bw); run \"bw login\" once in a terminal"
+          ],
+          "default": "os",
+          "scope": "application",
+          "markdownDescription": "Where **Session** sign-in reads `PS_USER` and `PS_PASS` first. If it has none, the extension falls back to `.env.local`, then `.env.development.local` (see `#ps-vscode-cpm.session.envFileLocation#`)."
+        },
+        "ps-vscode-cpm.session.passwordManagerRefs": {
+          "type": "object",
+          "default": {},
+          "additionalProperties": {
+            "type": "string"
+          },
+          "scope": "application",
+          "markdownDescription": "References for 1Password or Bitwarden, never the values. Keys are `PS_USER` and `PS_PASS`, or `<host>/PS_PASS` for one server only.\n\n1Password: `{ \"PS_USER\": \"op://Work/PowerSchool/username\", \"PS_PASS\": \"op://Work/PowerSchool/password\" }`\n\nBitwarden: item IDs, e.g. `{ \"PS_USER\": \"<item id>\", \"PS_PASS\": \"<item id>\" }`"
+        },
+        "ps-vscode-cpm.session.envFileLocation": {
+          "type": "string",
+          "enum": [
+            "repo",
+            "global"
+          ],
+          "enumDescriptions": [
+            "Read .env.local, then .env.development.local, in the open repo. They must be git-ignored and not tracked.",
+            "Read only the file in session.globalEnvFile; ignore repo env files."
+          ],
+          "default": "repo",
+          "scope": "application",
+          "description": "Which env file Session sign-in falls back to when the secure store has no credentials."
+        },
+        "ps-vscode-cpm.session.globalEnvFile": {
+          "type": "string",
+          "default": "~/.config/powerschool/.env.local",
+          "scope": "application",
+          "markdownDescription": "Global env file used when `#ps-vscode-cpm.session.envFileLocation#` is `global`. Must be named `.env.local` or `.env.development.local` and must not be inside a git repository."
         },
         "ps-vscode-cpm.username": {
           "type": "string",
           "default": "",
-          "description": "PowerSchool username for CPM session authentication (fallback for CPM APIs)",
-          "scope": "window"
+          "description": "Deprecated: no longer read. Use \"Store Session Credentials\".",
+          "scope": "window",
+          "markdownDeprecationMessage": "No longer used. Session credentials come from a secure store (Keychain / VS Code secret storage, 1Password, Bitwarden) or a git-ignored `.env.local`. Run **ps-vscode-cpm: Store Session Credentials**."
         },
         "ps-vscode-cpm.password": {
           "type": "string",
           "default": "",
-          "description": "PowerSchool password for CPM session authentication (fallback for CPM APIs)",
-          "scope": "window"
+          "description": "Deprecated: no longer read. Use \"Store Session Credentials\".",
+          "scope": "window",
+          "markdownDeprecationMessage": "No longer used. Session credentials come from a secure store (Keychain / VS Code secret storage, 1Password, Bitwarden) or a git-ignored `.env.local`. Run **ps-vscode-cpm: Store Session Credentials**."
+        },
+        "ps-vscode-cpm.authMethod": {
+          "type": "string",
+          "enum": [
+            "session",
+            "sso",
+            "sso-manual"
+          ],
+          "enumDescriptions": [
+            "Username/password session login (default, works on all servers)",
+            "Microsoft SSO with automatic cookie capture \u2014 opens Chrome/Edge via Playwright, you sign in, the session cookies are copied automatically (see ssoUsePlaywright). Falls back to guided cookie paste if that fails.",
+            "Manual SSO cookie paste \u2014 open PS in browser yourself, then paste JSESSIONID + psaid. No MSAL setup required."
+          ],
+          "default": "session",
+          "description": "Authentication method for the PowerSchool server.",
+          "scope": "application",
+          "markdownDeprecationMessage": "Replaced by the `#ps-vscode-cpm.loginMethods.session#` and `#ps-vscode-cpm.loginMethods.sso#` checkboxes. Your old value is migrated automatically."
+        },
+        "ps-vscode-cpm.oidcTenantId": {
+          "type": "string",
+          "default": "",
+          "description": "Azure AD tenant ID for PowerSchool OIDC SSO (e.g., 00000000-0000-0000-0000-000000000000). Required for the MSAL step of SSO sign-in. An identifier, not a secret.",
+          "scope": "application"
+        },
+        "ps-vscode-cpm.oidcClientId": {
+          "type": "string",
+          "default": "",
+          "description": "Azure AD client ID for the PowerSchool OIDC app (e.g., 00000000-0000-0000-0000-000000000000). Required for the MSAL step of SSO sign-in. An identifier, not a secret.",
+          "scope": "application"
+        },
+        "ps-vscode-cpm.ssoUsePlaywright": {
+          "type": "boolean",
+          "default": true,
+          "description": "Use a Playwright-driven browser to capture PowerSchool session cookies automatically during SSO sign-in. Requires Google Chrome or Microsoft Edge installed. Falls back to guided cookie paste if unavailable.",
+          "scope": "application"
+        },
+        "ps-vscode-cpm.ssoBrowserChannel": {
+          "type": "string",
+          "enum": [
+            "chrome",
+            "msedge",
+            "chromium"
+          ],
+          "default": "chrome",
+          "description": "Which installed browser Playwright drives for SSO cookie capture.",
+          "scope": "application"
+        },
+        "ps-vscode-cpm.ssoBrowserTimeoutSeconds": {
+          "type": "number",
+          "default": 180,
+          "description": "How long to wait for the user to complete SSO in the Playwright browser window before falling back to cookie paste.",
+          "scope": "application"
         },
         "ps-vscode-cpm.pluginWebRoot": {
           "type": "string",
@@ -280,12 +431,14 @@
         "ps-vscode-cpm.autoSync": {
           "type": "boolean",
           "default": true,
-          "description": "Automatically sync workspace directory when workspace opens"
+          "description": "Automatically sync workspace directory when workspace opens",
+          "scope": "application"
         },
         "ps-vscode-cpm.maxDepth": {
           "type": "number",
           "default": 5,
-          "description": "Maximum folder depth to sync"
+          "description": "Maximum folder depth to sync",
+          "scope": "application"
         },
         "ps-plugin.workspaceRoot": {
           "type": "string",
@@ -295,17 +448,26 @@
         },
         "ps-vscode-cpm.contentRoot": {
           "type": "string",
-          "enum": ["web_root", "queries_root", "user_schema_root"],
+          "enum": [
+            "web_root",
+            "queries_root",
+            "user_schema_root"
+          ],
           "default": "web_root",
-          "description": "Which CPM content root to browse. Use 'web_root' for standard pages, 'queries_root' or 'user_schema_root' for extended schema."
+          "description": "Which CPM content root to browse. Use 'web_root' for standard pages, 'queries_root' or 'user_schema_root' for extended schema.",
+          "scope": "application"
         }
       }
     }
   },
   "scripts": {
-    "lint": "eslint ."
+    "lint": "eslint .",
+    "test:unit": "node --test test/unit/*.unit.js"
   },
-  "dependencies": {},
+  "dependencies": {
+    "@azure/msal-node": "^5.2.2",
+    "playwright-core": "^1.62.1"
+  },
   "devDependencies": {
     "@types/node": "22.x",
     "@types/vscode": "^1.104.0",

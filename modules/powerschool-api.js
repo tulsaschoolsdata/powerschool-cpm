@@ -2,6 +2,9 @@ const vscode = require('vscode');
 const https = require('https');
 // @ts-ignore — JSON require is valid at runtime; resolveJsonModule not set in jsconfig
 const PKG_VERSION = require('../package.json').version ?? '0.0.0';
+const { readLoginMethods, resolveLoginMethod } = require('./login-methods');
+const PS_SSO_PROVIDERS = ['powerschool-sso', 'powerschool-sso-manual'];
+const LAST_METHOD_KEY = 'ps-vscode-cpm.lastLoginMethod'; // { [origin]: 'session' | 'sso' }
 
 function generateMultipartData(fields, boundary) {
     let data = '';
@@ -17,8 +20,15 @@ function generateMultipartData(fields, boundary) {
 class PowerSchoolAPI {
     constructor() {
         this.baseUrl = '';
-        this.username = '';
-        this.password = '';
+        /** @type {{ getCredentials: (origin: string) => Promise<{ credentials: { username: string, password: string, source: string } | null, problems: string[] }> } | null} */
+        this._credentials = null;
+        /** @type {{ session: boolean, sso: boolean }} checkbox settings ps-vscode-cpm.loginMethods.* */
+        this.loginMethods = { session: false, sso: false };
+        /** @type {'session' | 'sso' | null} method used for the current connection */
+        this.activeMethod = null;
+        /** @type {Promise<'session' | 'sso'> | null} pending "which method?" prompt, shared by concurrent requests */
+        this._methodChoice = null;
+        this.globalState = null;
 
         this.sessionValid = false;
         this.lastSessionCheck = 0;
@@ -27,7 +37,26 @@ class PowerSchoolAPI {
 
         this.contentIdCache = new Map();
         this.workspaceState = null;
-        this.rejectUnauthorized = true;
+    }
+
+    /**
+     * @param {object} _provider
+     * @param {object} _manualProvider
+     */
+    setAuthProvider(_provider, _manualProvider) {
+        // Auth providers are registered with vscode.authentication; routing is by provider ID.
+        // References stored here for potential future direct use.
+        this._authProvider = _provider;
+        this._manualAuthProvider = _manualProvider;
+    }
+
+    /** Session-login credentials come only from this service (secure store or git-ignored env file). */
+    setCredentialService(service) {
+        this._credentials = service;
+    }
+
+    setGlobalState(state) {
+        this.globalState = state;
     }
 
     setWorkspaceState(state) {
@@ -49,9 +78,7 @@ class PowerSchoolAPI {
     initialize() {
         const config = vscode.workspace.getConfiguration('ps-vscode-cpm');
         this.baseUrl = config.get('serverUrl', '').replace(/\/$/, '');
-        this.username = config.get('username');
-        this.password = config.get('password');
-        this.rejectUnauthorized = !config.get('allowInsecureSsl', false);
+        this.loginMethods = readLoginMethods(config);
 
         if (!this.baseUrl) {
             throw new Error('PowerSchool server URL not configured. Please set ps-vscode-cpm.serverUrl in settings.');
@@ -62,6 +89,8 @@ class PowerSchoolAPI {
         this.sessionValid = false;
         this.lastSessionCheck = 0;
         this.cookies.clear();
+        this.activeMethod = null;
+        this._methodChoice = null;
     }
 
     // ── HTTP layer ──────────────────────────────────────────────────────────
@@ -82,7 +111,6 @@ class PowerSchoolAPI {
             port,
             path,
             method,
-            rejectUnauthorized: this.rejectUnauthorized,
             headers: {
                 'User-Agent': `ps-vscode-cpm/${PKG_VERSION}`,
                 ...extraHeaders
@@ -160,11 +188,12 @@ class PowerSchoolAPI {
         this.parseCookies(res.headers['set-cookie']);
     }
 
-    async submitLogin() {
+    /** @param {string} username @param {string} password */
+    async submitLogin(username, password) {
         const postData = new URLSearchParams({
-            username: this.username,
-            password: this.password,
-            ldappassword: this.password,
+            username,
+            password,
+            ldappassword: password,
             request_locale: 'en_US'
         }).toString();
 
@@ -217,13 +246,21 @@ class PowerSchoolAPI {
         let isLoggedIn = await this.checkSession();
 
         if (!isLoggedIn) {
-            if (!this.username || !this.password) {
-                throw new Error('PowerSchool session credentials missing. Please configure username and password in VS Code settings.');
+            if (!this._credentials) {
+                throw new Error('PowerSchool session credentials are not available.');
+            }
+            const { credentials, problems } = await this._credentials.getCredentials(new URL(this.baseUrl).origin);
+            if (!credentials) {
+                throw new Error([
+                    'No PowerSchool session credentials found. Run "ps-vscode-cpm: Store Session Credentials",',
+                    'or put PS_USER and PS_PASS in a git-ignored .env.local.',
+                    ...problems
+                ].join(' '));
             }
             await this.getLoginPage();
-            isLoggedIn = await this.submitLogin();
+            isLoggedIn = await this.submitLogin(credentials.username, credentials.password);
             if (!isLoggedIn) {
-                throw new Error('PowerSchool login failed. Please check your credentials.');
+                throw new Error(`PowerSchool login failed with the credentials from ${credentials.source}.`);
             }
         }
 
@@ -231,7 +268,102 @@ class PowerSchoolAPI {
     }
 
     async ensureAuthenticated() {
-        await this.ensureSessionAuth();
+        const method = await this._chooseLoginMethod();
+        this.activeMethod = method;
+        if (method === 'sso') {
+            await this._ensureSSOAuth();
+        } else {
+            await this.ensureSessionAuth();
+        }
+    }
+
+    /**
+     * Pick the sign-in method from the loginMethods checkboxes. When both are checked,
+     * ask once per server and remember the answer in globalState.
+     * @returns {Promise<'session' | 'sso'>}
+     */
+    async _chooseLoginMethod() {
+        const origin = new URL(this.baseUrl).origin;
+        const remembered = this.globalState?.get(LAST_METHOD_KEY, {})?.[origin];
+        const resolved = resolveLoginMethod(this.loginMethods, remembered);
+
+        if (resolved === 'none') {
+            throw new Error('No sign-in method is enabled. Check Session or SSO in the ps-vscode-cpm.loginMethods settings.');
+        }
+        if (resolved !== 'ask') return resolved;
+
+        if (!this._methodChoice) {
+            this._methodChoice = this.promptLoginMethod(origin).finally(() => { this._methodChoice = null; });
+        }
+        return this._methodChoice;
+    }
+
+    /**
+     * Ask which method to use for this server and remember it.
+     * @param {string} [origin] defaults to the configured server
+     * @returns {Promise<'session' | 'sso'>}
+     */
+    async promptLoginMethod(origin = new URL(this.baseUrl).origin) {
+        const pick = await vscode.window.showQuickPick([
+            { label: 'SSO', description: 'Sign in through your identity provider', value: /** @type {'sso'} */ ('sso') },
+            { label: 'Session', description: 'PowerSchool username and password', value: /** @type {'session'} */ ('session') }
+        ], {
+            title: `Sign in to ${new URL(origin).host}`,
+            placeHolder: 'Which sign-in method should be used for this server?',
+            ignoreFocusOut: true
+        });
+        if (!pick) {
+            throw new Error('Sign-in cancelled: no sign-in method chosen.');
+        }
+        const map = { ...(this.globalState?.get(LAST_METHOD_KEY, {}) ?? {}), [origin]: pick.value };
+        await this.globalState?.update(LAST_METHOD_KEY, map);
+        return pick.value;
+    }
+
+    /**
+     * Use a stored SSO session (from either SSO provider) if one is still fresh; otherwise sign in.
+     * @param {boolean} [forceNew] skip stored sessions (expired or rejected with 401)
+     */
+    async _ensureSSOAuth(forceNew = false) {
+        const twelveHours = 12 * 60 * 60 * 1000;
+        const isFresh = (d) =>
+            (Date.now() - d.psSessionCaptured) <= twelveHours &&
+            // idTokenExpiry is null for cookie-paste sessions; skip that check.
+            !(d.idTokenExpiry && Date.now() > d.idTokenExpiry);
+
+        let data = null;
+        let hasStale = false;
+        if (!forceNew) {
+            for (const providerId of PS_SSO_PROVIDERS) {
+                const stored = await vscode.authentication.getSession(
+                    providerId, ['openid', 'profile', 'email'], { silent: true }
+                );
+                if (!stored) continue;
+                const d = JSON.parse(stored.accessToken);
+                if (!isFresh(d)) { hasStale = true; continue; }
+                if (!data || d.psSessionCaptured > data.psSessionCaptured) data = d;
+            }
+        }
+
+        if (!data) {
+            // The main provider tries browser capture first, then guided cookie paste.
+            // A stale stored session would be handed straight back by createIfNone, so force a new one.
+            const session = await vscode.authentication.getSession(
+                'powerschool-sso',
+                ['openid', 'profile', 'email'],
+                (forceNew || hasStale) ? { forceNewSession: true } : { createIfNone: true }
+            );
+            if (!session) {
+                throw new Error('PowerSchool SSO session not available. Run "Sign In with PowerSchool SSO".');
+            }
+            data = JSON.parse(session.accessToken);
+        }
+
+        this.cookies.clear();
+        this.cookies.set('JSESSIONID', data.jsessionid);
+        this.cookies.set('psaid', data.psaid);
+        this.sessionValid = true;
+        this.lastSessionCheck = Date.now();
     }
 
     getAuthHeaders() {
@@ -240,7 +372,8 @@ class PowerSchoolAPI {
 
     // ── API requests ────────────────────────────────────────────────────────
 
-    async makeRequest(endpoint, method = 'GET', data = null) {
+    /** @returns {Promise<{statusCode: number, data: any}>} */
+    async makeRequest(endpoint, method = 'GET', data = null, _isRetry = false) {
         await this.ensureAuthenticated();
 
         const body = data ? (typeof data === 'string' ? data : JSON.stringify(data)) : null;
@@ -258,6 +391,13 @@ class PowerSchoolAPI {
 
         const opts = this._httpOptions(endpoint, method, extraHeaders);
         const res = await this._httpRequest(opts, body);
+
+        // On 401 in SSO mode, force re-auth once then retry.
+        if (res.statusCode === 401 && this.activeMethod === 'sso' && !_isRetry) {
+            this.sessionValid = false;
+            await this._ensureSSOAuth(true);
+            return this.makeRequest(endpoint, method, data, true);
+        }
 
         if (res.statusCode === 403) {
             throw new Error('Insufficient PowerSchool permissions. Ensure your account has CPM admin access.');

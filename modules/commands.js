@@ -149,6 +149,9 @@ function registerCommands(context, api, treeProvider) {
     
     // Refresh command
     commands.push(registerCommandSafely('ps-vscode-cpm.refresh', () => {
+        // Also serves as "Connect": releases the startup hold set while settings were being changed
+        treeProvider.connectionGate = null;
+        vscode.commands.executeCommand('setContext', 'ps-vscode-cpm.connectionOnHold', false);
         api.clearAuth();
         treeProvider.refresh();
         vscode.window.showInformationMessage('PowerSchool connection refreshed! Tree will reload with new settings.');
@@ -932,5 +935,6 @@ module.exports = {
     registerFileCommands,
     registerPluginCommands,
     registerSnippetCommands,
-    findFirstDifference
+    findFirstDifference,
+    getOutputChannel
 };
